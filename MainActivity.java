@@ -159,6 +159,13 @@ public class MainActivity extends Activity {
     private volatile boolean btBaseline = false;
     private volatile boolean btDone = false;
     private volatile boolean watching = false;
+    private volatile boolean appActive = true;
+    private volatile boolean btLive = false;
+    private volatile boolean btScanning = false;
+    private volatile int btFilter = 0;
+    private volatile TreeMap<String, String[]> btFound = null;
+    private List<String> shownItems = new ArrayList<String>();
+    private TextView ovFilter, ovLive;
     private volatile String huntName = "";
     private volatile List<String[]> netRows = new ArrayList<String[]>();
     private volatile boolean scanDone = false;
@@ -295,6 +302,24 @@ public class MainActivity extends Activity {
                 markSpot();
             }
         });
+        ovFilter = overlay("SHOW: ALL", Gravity.TOP | Gravity.LEFT, 0, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                btFilter = (btFilter + 1) % 4;
+                String[] names = {"SHOW: ALL", "SHOW: NAMED", "SHOW: PAIRED", "SHOW: TRACKERS"};
+                ovFilter.setText(names[btFilter]);
+                TreeMap<String, String[]> f = btFound;
+                if (f != null) showBt(f, true);
+            }
+        });
+        ovLive = overlay("LIVE: OFF", Gravity.TOP | Gravity.RIGHT, 0, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                btLive = !btLive;
+                ovLive.setText(btLive ? "LIVE: ON" : "LIVE: OFF");
+                if (mode == BT) startTab(BT);
+            }
+        });
         ovSound.setText(soundOn ? "SOUND ON" : "SOUND OFF");
         root.addView(visual, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, (int) Hx.dp(this, 230)));
@@ -355,6 +380,22 @@ public class MainActivity extends Activity {
         if (prefs.getBoolean("guard_on", false)) guardStart();
     }
 
+    @Override
+    protected void onPause() {
+        appActive = false;
+        boolean was = hunting || walking;
+        hunting = false;
+        walking = false;
+        super.onPause();
+        if (was) setInfo("> stopped because you left the app. Open a tab to start again.");
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        appActive = true;
+    }
+
     private LinearLayout.LayoutParams tabParams() {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
@@ -389,6 +430,12 @@ public class MainActivity extends Activity {
     private void calibrate() {
         if (!hunting) {
             setInfo("> start HUNT first, stand 1 m from the router, then tap SET 1 m");
+            return;
+        }
+        if (huntKind == 1) {
+            prefs.edit().putFloat("btref", (float) lastSmooth).apply();
+            setInfo(String.format(Locale.US,
+                    "[ OK ] calibrated: %.0f dBm now counts as 1 metre for Bluetooth.", lastSmooth));
             return;
         }
         float ref = (float) lastSmooth;
@@ -465,6 +512,8 @@ public class MainActivity extends Activity {
         ovSound.setVisibility(mode == HUNT ? View.VISIBLE : View.GONE);
         ovCal.setVisibility(mode == HUNT ? View.VISIBLE : View.GONE);
         ovMark.setVisibility(mode == MORE && walking ? View.VISIBLE : View.GONE);
+        ovFilter.setVisibility(mode == BT ? View.VISIBLE : View.GONE);
+        ovLive.setVisibility(mode == BT ? View.VISIBLE : View.GONE);
     }
 
     private String[] permList() {
@@ -636,9 +685,15 @@ public class MainActivity extends Activity {
         ui.post(new Runnable() {
             @Override
             public void run() {
+                if (items.equals(shownItems)) return;
+                int first = listView.getFirstVisiblePosition();
+                View v = listView.getChildAt(0);
+                int top = v == null ? 0 : v.getTop();
+                shownItems = new ArrayList<String>(items);
                 adapter.clear();
                 adapter.addAll(items);
                 adapter.notifyDataSetChanged();
+                listView.setSelectionFromTop(first, top);
             }
         });
     }
@@ -1254,6 +1309,7 @@ public class MainActivity extends Activity {
     // HUNT (live signal meter with geiger beeps)
     // ------------------------------------------------------------------
     private void beep(final int hz, int ms) {
+        if (!appActive) return;
         try {
             int rate = 22050;
             int n = rate * ms / 1000;
@@ -1278,6 +1334,12 @@ public class MainActivity extends Activity {
             }, ms + 120);
         } catch (Exception ignored) {
         }
+    }
+
+    private static double median(List<Double> l) {
+        List<Double> c = new ArrayList<Double>(l);
+        Collections.sort(c);
+        return c.get(c.size() / 2).doubleValue();
     }
 
     private static String zone(double r) {
@@ -1379,7 +1441,11 @@ public class MainActivity extends Activity {
             }
             try {
                 bleScanner = btAd.getBluetoothLeScanner();
-                if (bleScanner != null) bleScanner.startScan(bleCb);
+                if (bleScanner != null) {
+                    android.bluetooth.le.ScanSettings fast = new android.bluetooth.le.ScanSettings.Builder()
+                            .setScanMode(android.bluetooth.le.ScanSettings.SCAN_MODE_LOW_LATENCY).build();
+                    bleScanner.startScan(null, fast, bleCb);
+                }
             } catch (Exception e) {
                 bleScanner = null;
             }
@@ -1389,6 +1455,7 @@ public class MainActivity extends Activity {
             setItems(new ArrayList<String>(Arrays.asList(
                     "[+] HOW TO HUNT\nWalk slowly. Beeps get FASTER and HIGHER when you are closer to the signal source. Turn the media volume up.\n\nFor exact distances: stand 1 metre from the router and tap SET 1 m on the graph.")));
             final List<Float> hist = new ArrayList<Float>();
+            final List<Double> win = new ArrayList<Double>();
             double smooth = Double.NaN;
             double prevText = Double.NaN;
             double maxSeen = -200;
@@ -1417,7 +1484,10 @@ public class MainActivity extends Activity {
                 }
                 if (!Double.isNaN(sample)) {
                     lastSample = now;
-                    smooth = Double.isNaN(smooth) ? sample : smooth * 0.4 + sample * 0.6;
+                    win.add(Double.valueOf(sample));
+                    if (win.size() > (bt ? 7 : 3)) win.remove(0);
+                    double med = median(win);
+                    smooth = Double.isNaN(smooth) ? med : smooth * 0.5 + med * 0.5;
                     lastSmooth = smooth;
                     maxSeen = Math.max(maxSeen, smooth);
                 }
@@ -1482,8 +1552,9 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------------
     // BLUETOOTH
     // ------------------------------------------------------------------
-    private static double btDist(double rssi) {
-        return Math.max(0.3, Math.pow(10, (-59.0 - rssi) / 25.0));
+    private double btDist(double rssi) {
+        double ref = prefs.getFloat("btref", -59f);
+        return Math.max(0.3, Math.pow(10, (ref - rssi) / 25.0));
     }
 
     private static String btZone(double r) {
@@ -1601,7 +1672,8 @@ public class MainActivity extends Activity {
             } else {
                 if (row[0].length() == 0 && name != null) row[0] = name;
                 if (!row[3].contains(kind)) row[3] = row[3] + "+" + kind;
-                row[2] = String.valueOf(rssi);
+                int oldR = btRssi(row);
+                row[2] = String.valueOf(oldR <= -200 ? rssi : (int) Math.round(oldR * 0.7 + rssi * 0.3));
                 if (bonded) row[5] = "paired";
                 if (row[4].equals("BLE device")) row[4] = btType(d);
             }
@@ -1635,6 +1707,15 @@ public class MainActivity extends Activity {
                 return btRssi(b) - btRssi(a);
             }
         });
+        if (btFilter != 0) {
+            List<String[]> fl = new ArrayList<String[]>();
+            for (String[] r : rows) {
+                boolean keep = btFilter == 1 ? (r[0].length() > 0 || r[9].length() > 0)
+                        : (btFilter == 2 ? r[5].length() > 0 : r[4].contains("tracker"));
+                if (keep) fl.add(r);
+            }
+            rows = fl;
+        }
         boolean fit = btRows.isEmpty();
         btRows = rows;
         SimpleDateFormat df = new SimpleDateFormat("d MMM HH:mm", Locale.US);
@@ -1645,7 +1726,8 @@ public class MainActivity extends Activity {
         int trackers = 0;
         for (String[] r : rows) {
             int rs = btRssi(r);
-            String nm = r[0].length() == 0 ? "(no name)" : r[0];
+            String nm = r[0].length() == 0
+                    ? (r[7].length() > 0 ? "(unnamed " + r[7].split(",")[0] + ")" : "(no name)") : r[0];
             boolean trk = r[4].contains("tracker");
             if (trk) trackers++;
             if (r[8].equals("NEW")) newCount++;
@@ -1714,12 +1796,20 @@ public class MainActivity extends Activity {
             setInfo("[FAIL] Bluetooth is off. Turn it on in the phone settings, then press BT again.");
             return;
         }
+        int waited = 0;
+        while (btScanning && waited < 25) {
+            Thread.sleep(100);
+            waited++;
+        }
+        btScanning = true;
+        final int myTok = scanToken;
         btBaseline = prefs.getBoolean("btbase", false);
         btDone = false;
         btRows = new ArrayList<String[]>();
         radar.setBlips(new ArrayList<RadarView.Blip>());
         setInfo("> scanning Bluetooth (about 12 seconds) ...");
         final TreeMap<String, String[]> found = new TreeMap<String, String[]>();
+        btFound = found;
         final CountDownLatch done = new CountDownLatch(1);
         BroadcastReceiver rc = new BroadcastReceiver() {
             @Override
@@ -1734,6 +1824,12 @@ public class MainActivity extends Activity {
                     }
                 } else if (BluetoothAdapter.ACTION_DISCOVERY_FINISHED.equals(a)) {
                     done.countDown();
+                    if (btLive && myTok == scanToken && appActive) {
+                        try {
+                            ad.startDiscovery();
+                        } catch (Exception ignored) {
+                        }
+                    }
                 }
             }
         };
@@ -1792,12 +1888,20 @@ public class MainActivity extends Activity {
         }
         try {
             le = ad.getBluetoothLeScanner();
-            if (le != null) le.startScan(cb);
+            if (le != null) {
+                android.bluetooth.le.ScanSettings fast = new android.bluetooth.le.ScanSettings.Builder()
+                        .setScanMode(android.bluetooth.le.ScanSettings.SCAN_MODE_LOW_LATENCY).build();
+                le.startScan(null, fast, cb);
+            }
         } catch (Exception e) {
             le = null;
         }
         try {
-            done.await(14, TimeUnit.SECONDS);
+            if (btLive) {
+                while (scanToken == myTok && appActive) Thread.sleep(300);
+            } else {
+                done.await(14, TimeUnit.SECONDS);
+            }
         } finally {
             try {
                 ad.cancelDiscovery();
@@ -1811,6 +1915,7 @@ public class MainActivity extends Activity {
                 unregisterReceiver(rc);
             } catch (Exception ignored) {
             }
+            btScanning = false;
         }
 
         try {
@@ -1996,7 +2101,7 @@ public class MainActivity extends Activity {
         long lastAlarm = 0L;
         boolean alarmed = false;
         try {
-            while (!stale()) {
+            while (!stale() && appActive) {
                 long now = System.currentTimeMillis();
                 long ls;
                 int r;
@@ -2411,7 +2516,7 @@ public class MainActivity extends Activity {
                             prefs.edit().remove("sp_hist").apply();
                             setInfo("[ OK ] Speed history cleared.");
                         } else if (which == 6) {
-                            prefs.edit().remove("ref24").remove("ref5").apply();
+                            prefs.edit().remove("ref24").remove("ref5").remove("btref").apply();
                             setInfo("[ OK ] Distance calibration reset.");
                         } else {
                             new AlertDialog.Builder(MainActivity.this)
